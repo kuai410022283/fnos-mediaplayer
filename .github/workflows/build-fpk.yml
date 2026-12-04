@@ -43,15 +43,44 @@ jobs:
             TAG_VERSION="${GITHUB_REF#refs/tags/}"
           fi
 
-          # Ensure leading v for tag, and strip v for raw version number
-          if [[ "$TAG_VERSION" != v* ]]; then
-            TAG_VERSION="v${TAG_VERSION}"
-          fi
+          # Normalize user input: trim spaces, strip a leading "v", and tolerate typos
+          # such as "v.1.1.29" (a stray dot after the v once caused a 404 download).
+          TAG_VERSION="$(printf '%s' "$TAG_VERSION" | tr -d '[:space:]')"
+          TAG_VERSION="${TAG_VERSION#v}"
+          TAG_VERSION="${TAG_VERSION#.}"
+          TAG_VERSION="v${TAG_VERSION}"
           RAW_VERSION="${TAG_VERSION#v}"
+
+          # Fail fast on a malformed version instead of downloading a 404 URL.
+          if ! printf '%s' "$RAW_VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Invalid version input '${VERSION_INPUT}' (normalized: '${TAG_VERSION}'). Expected something like v1.1.29."
+            exit 1
+          fi
 
           echo "tag_version=${TAG_VERSION}" >> $GITHUB_OUTPUT
           echo "raw_version=${RAW_VERSION}" >> $GITHUB_OUTPUT
           echo "Building for Tag: ${TAG_VERSION} (Raw version: ${RAW_VERSION})"
+
+      - name: Verify upstream release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_VERSION="${{ steps.version.outputs.tag_version }}"
+          if ! gh release view "${TAG_VERSION}" --repo "${MEDIAPLAYER_REPO}" \
+               --json assets --jq '.assets[].name' > /tmp/upstream-assets.txt 2>/tmp/upstream-err.txt; then
+            echo "::error::Upstream release ${TAG_VERSION} not found in ${MEDIAPLAYER_REPO}: $(cat /tmp/upstream-err.txt)"
+            exit 1
+          fi
+          echo "=== Assets in ${MEDIAPLAYER_REPO}@${TAG_VERSION} ==="
+          cat /tmp/upstream-assets.txt
+          MISSING=0
+          for asset in mediaplayer-linux-amd64.tar.gz mediaplayer-linux-arm64.tar.gz; do
+            if ! grep -qx "${asset}" /tmp/upstream-assets.txt; then
+              echo "::error::Missing asset ${asset} in release ${TAG_VERSION}"
+              MISSING=1
+            fi
+          done
+          [ "${MISSING}" -eq 0 ] || exit 1
 
       - name: Download upstream mediaplayer releases
         run: |
@@ -122,20 +151,47 @@ jobs:
 
       - name: Download fnpack packaging tool
         run: |
-          FNPACK_URL="https://static2.fnnas.com/fnpack/fnpack-1.0.4-linux-amd64"
+          # 1.3.4 is the first documented release with the cert/sign commands.
+          # 1.0.4 has neither `fnpack cert` nor build --key/--cert, so it can only
+          # produce unsigned packages.
+          FNPACK_URL="https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64"
           echo "Downloading fnpack from ${FNPACK_URL}"
           curl -fSL -o fnpack "${FNPACK_URL}"
           chmod +x fnpack
           ./fnpack --help || ./fnpack version || true
+
+      - name: Restore signing certificate
+        id: cert
+        env:
+          FNPACK_KEY_B64: ${{ secrets.FNPACK_KEY_B64 }}
+          FNPACK_CERT_B64: ${{ secrets.FNPACK_CERT_B64 }}
+        run: |
+          # Secrets are base64 of developer.key / developer.crt. The private key must
+          # never be committed; it only exists for the lifetime of this job.
+          if [ -z "${FNPACK_KEY_B64}" ] || [ -z "${FNPACK_CERT_B64}" ]; then
+            echo "::warning::FNPACK_KEY_B64 / FNPACK_CERT_B64 未配置，本次将构建未签名包（不能上架）"
+            echo "sign_args=" >> $GITHUB_OUTPUT
+            echo "signed=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          mkdir -p .cert
+          printf '%s' "${FNPACK_KEY_B64}" | base64 -d > .cert/developer.key
+          printf '%s' "${FNPACK_CERT_B64}" | base64 -d > .cert/developer.crt
+          chmod 700 .cert
+          chmod 600 .cert/developer.key
+          ./fnpack cert status || true
+          echo "sign_args=--key .cert/developer.key --cert .cert/developer.crt" >> $GITHUB_OUTPUT
+          echo "signed=true" >> $GITHUB_OUTPUT
 
       - name: Build fnOS FPK package
         id: build_fpk
         run: |
           RAW_VERSION="${{ steps.version.outputs.raw_version }}"
           FPK_FINAL_NAME="${PACKAGE_NAME}_all_v${RAW_VERSION}.fpk"
+          SIGN_ARGS="${{ steps.cert.outputs.sign_args }}"
 
-          echo "Building package using fnpack..."
-          ./fnpack build --directory package
+          echo "Building package using fnpack... (sign args: ${SIGN_ARGS:-none})"
+          ./fnpack build --directory package ${SIGN_ARGS}
 
           # Detect built .fpk file name
           BUILT_FPK=$(ls *.fpk package/*.fpk 2>/dev/null | head -n 1)
@@ -147,6 +203,18 @@ jobs:
           echo "Found generated package: ${BUILT_FPK}"
           mv "${BUILT_FPK}" "${FPK_FINAL_NAME}"
 
+          # A signed package carries META-INF/signature.json (plus developer.crt);
+          # an unsigned one does not.
+          if tar tzf "${FPK_FINAL_NAME}" | grep -qx 'META-INF/signature.json'; then
+            echo "=== 签名校验通过：包内含 META-INF/signature.json ==="
+            tar tzf "${FPK_FINAL_NAME}" | grep '^META-INF/' || true
+          elif [ "${{ steps.cert.outputs.signed }}" = "true" ]; then
+            echo "::error::已配置签名证书，但产物中没有 META-INF/signature.json，签名失败！"
+            exit 1
+          else
+            echo "::warning::产物未签名（无 META-INF/signature.json），仅可本地安装调试，不能上架"
+          fi
+
           sha256sum "${FPK_FINAL_NAME}" > "${FPK_FINAL_NAME}.sha256"
 
           echo "fpk_path=${FPK_FINAL_NAME}" >> $GITHUB_OUTPUT
@@ -154,6 +222,10 @@ jobs:
 
           echo "=== Package Build Success ==="
           ls -lh "${FPK_FINAL_NAME}" "${FPK_FINAL_NAME}.sha256"
+
+      - name: Remove signing certificate
+        if: always()
+        run: rm -rf .cert
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
